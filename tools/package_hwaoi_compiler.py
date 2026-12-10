@@ -54,7 +54,7 @@ def source_files():
     raw = subprocess.check_output(["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"], cwd=ROOT)
     for name in sorted(set(raw.decode("utf-8").split("\0")) - {""}):
         path = Path(name)
-        if path.parts[0] in ("compiler", "config", "recomp", "runtime", "tools", "tests") or name in (
+        if path.parts[0] in ("compiler", "config", "launcher", "recomp", "runtime", "tools", "tests") or name in (
                 "LICENSE", "LICENSE-MIT", "THIRD_PARTY_NOTICES.md", "README.md", "VERSION", "AGENTS.md"):
             problems = check_content.problems_for(ROOT / path)
             if problems:
@@ -122,9 +122,12 @@ def package(args):
         copy(cached, licenses / name)
     subprocess.run([str(args.llvm / "bin/clang.exe"), "-O2", "-mwindows", "-municode", "-Wall", "-Wextra", "-Werror",
                     str(ROOT / "compiler/launcher.c"), "-o", str(out / "HWAoI-Compiler.exe")], check=True)
+    subprocess.run([str(args.llvm / "bin/clang.exe"), "-O2", "-mwindows", "-municode", "-Wall", "-Wextra", "-Werror",
+                    str(ROOT / "launcher/launcher.c"), "-o", str(out / "HWAoI-Launcher.exe")], check=True)
     (out / "START-HERE.txt").write_text(
         "HWAoI Recomp Compiler - experimental Windows x64 preview\n\n"
         "1. Extract this complete ZIP to a writable folder. No Python/.NET/compiler installation is needed.\n"
+        "   Or open HWAoI-Launcher.exe: build, Auto graphics presets, settings, mods and Play in one window.\n"
         "2. Open HWAoI-Compiler.exe. Select your own matching NUP and an output folder on a drive with 20+ GiB free.\n"
         "3. Click Compile / update. After completion, click Open compiled game.\n"
         "   To reopen a build later, set Output folder to its exact path and click Open compiled game.\n\n"

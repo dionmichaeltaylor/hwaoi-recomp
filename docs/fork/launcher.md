@@ -3,8 +3,17 @@
 A single window that takes the place of the compiler GUI. It builds the game from your own NUP, picks graphics
 settings for your PC (Auto), edits `hwaoi.ini`, manages RomFS mods, and starts the game.
 
+**Windows:** extract the upstream compiler ZIP, then extract `HWAoI-Launcher-addon.zip` into the same folder
+(next to `HWAoI-Compiler.exe`) and open **HWAoI-Launcher.exe**. It starts the bundle's own Python with
+`source\launcher\gui.py`, so nothing else needs installing.
+
+From source: `python -m launcher --bundle <compiler bundle folder>`
+
+Packaging:
+
 ```text
-python -m launcher --bundle <compiler bundle folder>     # from the bundle: python\python.exe -m launcher
+python tools/package_launcher_addon.py --out work/launcher-addon --zip work/HWAoI-Launcher-addon.zip   # add-on ZIP
+python tools/package_hwaoi_compiler.py ...    # the full compiler bundle now also ships HWAoI-Launcher.exe
 ```
 
 | Tab | What it does |
@@ -45,5 +54,5 @@ xvfb-run python tests/launcher_gui_test.py       # the window against a fake com
 ## Not done yet
 
 - Signed-checksum self-updates (needs a release location first)
-- Packaging the launcher into the compiler bundle's release ZIP, plus a `HWAoI-Launcher.exe` stub like `installer/launcher`
+- A first run of HWAoI-Launcher.exe on real Windows (Wine does not run in the build container)
 - Settings for features that don't exist upstream yet (DLSS, frame generation, Reflex/Anti-Lag, ultrawide)

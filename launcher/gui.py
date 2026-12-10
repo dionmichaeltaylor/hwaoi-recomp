@@ -390,7 +390,8 @@ class Launcher:
         self.mod_list.selection_set(select)
 
     def open_mods(self):
-        if not self.output:
+        if not self.built():   # the compiler refuses a new output folder that already has files in it
+            messagebox.showinfo(TITLE, 'Build the game first; the mods folder is made inside the game folder.')
             return
         self.output.mods_dir.mkdir(parents=True, exist_ok=True)
         if os.name == 'nt':

@@ -4,6 +4,8 @@ Run: python tests/launcher_test.py
 """
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -279,6 +281,22 @@ class CoreTest(unittest.TestCase):
         state.mods[0]['enabled'] = False
         self.output.apply_mods(state)
         self.assertNotIn('ROMFS_MODS', ini.parse(self.output.ini_path.read_text()))
+
+
+class ExeTest(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('x86_64-w64-mingw32-gcc') or shutil.which('clang'), 'no Windows C compiler')
+    def test_launcher_exe_compiles(self):
+        cc = shutil.which('x86_64-w64-mingw32-gcc')
+        flags = [] if cc else ['--target=x86_64-w64-mingw32']
+        cc = cc or shutil.which('clang')
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / 'HWAoI-Launcher.exe'
+            done = subprocess.run([cc, *flags, '-O2', '-mwindows', '-municode', '-Wall', '-Wextra', '-Werror',
+                                   str(ROOT / 'launcher/launcher.c'), '-o', str(out)], capture_output=True, text=True)
+            if done.returncode and not cc.endswith('mingw32-gcc'):
+                self.skipTest('clang has no Windows sysroot here')
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(out.read_bytes()[:2], b'MZ')
 
 
 if __name__ == '__main__':
