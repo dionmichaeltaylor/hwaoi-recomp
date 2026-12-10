@@ -80,8 +80,11 @@ SETTINGS = (
             restart=False,
             help='Above 60 the whole game runs faster upstream (gameplay timing is not fixed yet). '
                  'Needs a build with "Allow 90 / 120 FPS".'),
-    Setting('REPLAY_ASYNC', 'Asynchronous GPU replay', 'Performance', 'performance', '0', ('0', '1'), labels=ON_OFF,
-            help='Experimental: more FPS, up to one frame more latency.'),
+    Setting('REPLAY_ASYNC', 'GPU frame prep on its own thread', 'Performance', 'performance', '0', ('0', '1'),
+            labels=ON_OFF, help='Same as the in-game Advanced tab. Experimental: more FPS, up to one frame more latency.'),
+    Setting('SPLIT_DRAWS', 'Early GPU submission (draws)', 'Performance', 'performance', '64', low=0, high=1000,
+            help='Submits GPU work every N draws so the GPU starts earlier; 0 turns it off. Worth testing 0 and 256 '
+                 'in crowded battles.'),
     Setting('LAZY_HEAP', 'Demand-commit heap', 'Performance', 'performance', 'auto', ('auto', '0', '1'),
             labels={'auto': 'Auto', '0': 'Off', '1': 'On'},
             help='Windows only. Commits game memory as it is used; helps PCs with 16 GB of RAM.'),
