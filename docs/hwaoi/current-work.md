@@ -1,5 +1,38 @@
 # Live bring-up ledger — 2026-11-06
 
+## December 10: performance fixes from a 10.7-minute GTX 1660 Ti run (TOTK_TRACE=perf)
+
+The run averaged 45 FPS (25 of 220 windows under 30). These changes target what its log attributes the losses to.
+All compile on Linux clang; the CPU fixtures below pass at O0/O2. None has been run in the game or on a GPU yet, so
+no FPS or hitch improvement is claimed until a repeat run's log shows it.
+
+- GPU time in fights (20-31 ms against about 1 ms in menus) followed the vertex ranges bound from host memory: the
+  4655 MiB CPU_UNCACHED|COMPRESSIBLE pool stays imported because its whole-pool mirror does not fit the 6 GiB budget,
+  so every vertex stream there is read over PCIe (1.6-6.1 GiB of bound ranges a frame). Uniform blocks already come
+  from vk_usnap.c's copies. The read-only vertex cache now defaults to `auto`: on once the mirror refused a pool for
+  the budget, off otherwise; `TOTK_VERTEX_CACHE=0|1|ab` behave as before. Its log line counts streams it skipped by
+  reason (too small, over 64 MiB, mirrored, texture-stale, no room) to size the next step. Test:
+  test_vertex_cache_auto.py. The existing Windows GPU fixture's stubs are extended for the new calls.
+- RomFS first-open SHA-256 ran on the opening thread: 194-437 MiB entries froze frames for 1.6-3.6 s. An unverified
+  entry now opens at once and a below-normal-priority worker hashes it; a mismatch is still fatal and only passed
+  entries enter romfs-verified.bin. `TOTK_ROMFS_VERIFY=sync` restores check-before-open. Test:
+  test_romfs_background_verify.py (pthread stand-ins for the platform calls).
+- One 6.25 MiB texture was uploaded whole every frame (375 MiB/s) while the write watch found 80-240 written pages a
+  frame. Single-level, single-layer 2D colour textures now upload only the rows the written pages touch (block-linear
+  bands of one block height, or linear rows) when that is at most half the texture; anything else uploads whole.
+  `TOTK_TEX_PARTIAL=0` turns it off. With TOTK_TRACE=perf a texture uploaded 600 times is named once, and the
+  re-upload line counts partial uploads. Test: test_texture_partial_upload.py (bands cover every written byte; band
+  copies equal the full deswizzle; a truncated-band mutation fails it).
+- The first one-shot draw needing a new shader waited 758 ms while the render thread started a translator process;
+  later waits on running children were mostly 20-150 ms. The translator children (the run-time limit plus the render
+  thread's spare) now start on a background thread at boot (`TOTK_XLATE_PRESTART=0` disables). One-shot draws still
+  wait for their shaders: skipping them would leave generated volumes and LUTs empty. Not covered by a fixture.
+- Slow-frame lines add the RomFS read time and bytes of that frame, so hitches that blocked no render-thread wait can
+  be put down to loading or ruled out.
+- Not changed: texture binding storage checks (about 500 a frame in fights) already run once per texture per
+  submission from the region snapshots.
+
+
 ## November 6: rendering, movie and bandwidth investigation
 
 - Corrected sampled UNORM/sRGB reinterpretation at explicit registered views.

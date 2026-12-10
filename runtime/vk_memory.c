@@ -879,6 +879,22 @@ int vk_mem_changed_snap(uint64_t addr, uint64_t size, uint32_t since, uint32_t e
     return untracked ? -1 : changed;
 }
 
+// After vk_mem_changed or vk_mem_changed_snap answered 1 for [addr, addr + size) from since: which 4 KiB pages of it
+// (page 0 is the one holding addr) carry a write newer than since. Only reads observations already in the table; a
+// write after them keeps its write-watch bit and newer stamp for the next check. Returns the pages marked.
+uint64_t vk_mem_changed_pages(uint64_t addr, uint64_t size, uint32_t since, uint8_t *bits, uint64_t nbits) {
+    if (!size) return 0;
+    uint64_t lo = addr & ~0xfffull, hi = (addr + size + 0xfff) & ~0xfffull, n = 0;
+    memset(bits, 0, (size_t)nbits);
+    plat_mutex_lock_shared(&gen_lock);
+    for (uint64_t a = lo, i = 0; a < hi && i < nbits; a += 1ull << GEN_PAGE_SHIFT, i++) {
+        uint32_t *s = gen_slot(a, 0);
+        if (s && *s > since) bits[i] = 1, n++;
+    }
+    plat_mutex_unlock_shared(&gen_lock);
+    return n;
+}
+
 void vk_mem_snap_stats(uint64_t *checks, uint64_t *calls, uint64_t *untracked) {
     *checks = __atomic_exchange_n(&n_snap_checks, 0, __ATOMIC_RELAXED);
     *calls = __atomic_exchange_n(&n_snap_calls, 0, __ATOMIC_RELAXED);
@@ -1711,6 +1727,12 @@ void vk_mem_mirror_begin(void) {
 }
 
 int vk_mem_mirror_pending(void) { return npend; }
+
+// Bytes of pools that stayed imported because their mirror did not fit the VRAM budget (0 in import mode): a discrete
+// GPU reads what draws bind there over PCIe, so vk_vertex_cache.c's auto mode snapshots their vertex streams instead.
+uint64_t vk_mem_mirror_budget_refused(void) {
+    return vk_mirror_on ? (uint64_t)__atomic_load_n(&m_refused_bytes[MR_BUDGET], __ATOMIC_RELAXED) : 0;
+}
 
 void vk_mem_mirror_prologue(VkCommandBuffer cb) {
     if (!npend) return;

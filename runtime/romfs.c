@@ -261,6 +261,75 @@ static void verify_entry(uint64_t i) {
     if (fresh) verified_save();
 }
 
+// First-open verification off the opening thread. Hashing a whole entry where the game opens it stalled the game's
+// loader for as long as the hash took (194-437 MiB entries: 1.6-3.6 s frames in the field). By default an entry that is
+// not yet verified opens at once and goes to a below-normal-priority worker that hashes it; a mismatch is still fatal
+// (rt_fatal), and an entry joins romfs-verified.bin only after it passed. Bytes the game reads before the worker
+// reaches the entry are unchecked for that long, so TOTK_ROMFS_VERIFY=sync keeps the old check-before-open order.
+static PlatMutex vq_lock = PLAT_MUTEX_INIT;
+static PlatCond vq_cond = PLAT_COND_INIT;
+static uint64_t *vq;                 // vq_lock: pending entry indexes, FIFO in [vq_head, vq_tail)
+static uint64_t vq_head, vq_tail, vq_cap;
+static uint8_t *vq_queued;           // vq_lock: per entry, already queued or verified by the worker
+static int vq_mode = -1;             // 1 background (default), 0 sync
+static int vq_started;
+
+static void verify_worker(void *arg) {
+    (void)arg;
+    plat_thread_priority(PLAT_PRIO_BELOW_NORMAL);
+    for (;;) {
+        plat_mutex_lock(&vq_lock);
+        while (vq_head == vq_tail) plat_cond_wait(&vq_cond, &vq_lock);
+        uint64_t i = vq[vq_head++ % vq_cap];
+        plat_mutex_unlock(&vq_lock);
+        verify_entry(i);
+    }
+}
+
+static int verify_in_background(void) {
+    if (vq_mode < 0) {
+        const char *mode = cfg_get("TOTK_ROMFS_VERIFY");
+        vq_mode = !(mode && !strcmp(mode, "sync"));
+        if (!vq_mode) rt_log("RomFS: entries are verified before their first open (TOTK_ROMFS_VERIFY=sync)");
+    }
+    return vq_mode;
+}
+
+// Queues entry i for the worker; 0 when it cannot (the caller then verifies it itself).
+static int verify_queue(uint64_t i) {
+    plat_mutex_lock(&vq_lock);
+    if (!vq_queued) {
+        vq_queued = calloc(file_count ? (size_t)file_count : 1, 1);
+        vq_cap = file_count ? file_count : 1;   // every entry is queued at most once, so the ring never overflows
+        vq = malloc((size_t)vq_cap * sizeof *vq);
+        if (!vq_queued || !vq) {
+            free(vq_queued), free(vq), vq_queued = NULL, vq = NULL;
+            plat_mutex_unlock(&vq_lock);
+            return 0;
+        }
+    }
+    if (!vq_started) {
+        if (!plat_thread_spawn(verify_worker, NULL, "romfs-verify", 0)) {
+            plat_mutex_unlock(&vq_lock);
+            return 0;
+        }
+        vq_started = 1;
+    }
+    if (!vq_queued[i]) {
+        vq_queued[i] = 1;
+        vq[vq_tail++ % vq_cap] = i;
+        plat_cond_signal(&vq_cond);
+    }
+    plat_mutex_unlock(&vq_lock);
+    return 1;
+}
+
+static void verify_on_open(uint64_t i) {
+    need(i < file_count, "hash entry index");
+    if (__atomic_load_n(&entry_verified[i], __ATOMIC_ACQUIRE)) return;
+    if (!verify_in_background() || !verify_queue(i)) verify_entry(i);
+}
+
 static void open_nup_storage(const char *dir) {
     const char *override = getenv("HWAOI_NUP_PATH");
     need(snprintf(image_file, sizeof image_file, "%s", override && *override ? override : ROMFS_NUP_PATH) <
@@ -767,7 +836,7 @@ uint32_t romfs_open(uint64_t *out, const char *path, int mode) {
     if (i == UINT64_MAX) return romfs_open_result(path, mode, out, FS_R_PATH_NOT_FOUND);
     uint32_t ov = overlay_slot(i);
 #ifdef ROMFS_NUP_MODE
-    if (!ov) verify_entry(i);
+    if (!ov) verify_on_open(i);
 #endif
     PlatFile *f = NULL;
     if (ov) {
@@ -821,7 +890,7 @@ uint32_t romfs_read(uint64_t *out, uint64_t h, int64_t offset, void *buffer, uin
     uint64_t base, fsize;
     if (!out || offset < 0 || !handle_source(h, &f, &base, &fsize)) return FS_R_INVALID;
     if ((uint64_t)offset > fsize || (!buffer && size)) return FS_R_INVALID;
-    uint64_t n = size < fsize - (uint64_t)offset ? size : fsize - (uint64_t)offset, done = 0;
+    uint64_t n = size < fsize - (uint64_t)offset ? size : fsize - (uint64_t)offset, done = 0, t0 = plat_now_ns();
     if (f == image && image_map) {
         memcpy(buffer, image_map + base + (uint64_t)offset, (size_t)n);
         done = n;
@@ -832,6 +901,7 @@ uint32_t romfs_read(uint64_t *out, uint64_t h, int64_t offset, void *buffer, uin
         if (r <= 0) rt_fatal("RomFS read failure at %#llx", (unsigned long long)(base + offset + done));
         done += (uint64_t)r;
     }
+    perf_io_add(plat_now_ns() - t0, done);
     *out = done;
     return 0;
 }

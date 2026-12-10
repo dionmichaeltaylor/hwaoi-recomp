@@ -21,18 +21,37 @@ static VertexEntry entries[VERTEX_ENTRIES];
 static VkDescriptorBufferInfo prepared[17];
 static uint64_t bytes, sequence, generation=1, gpu_epoch=1;
 static uint64_t hits, copies, copied_bytes, evictions;
+// Streams the cache left on their imported buffer since the last log line, by reason.
+static uint64_t skip_small, skip_large, skip_mirrored, skip_stale, skip_full;
 static int cache_mode=-1;
 static VmaPool pool;
 static int pool_tried;
 static uint64_t last_log;
+// TOTK_VERTEX_CACHE: 0 off, 1 on, ab alternates (TOTK_AB), auto (default) on once the VRAM mirror left a pool in host
+// memory for the budget (vk_mem_mirror_budget_refused). There the GPU read every vertex stream of the pool over PCIe:
+// a 4655 MiB pool on a 6 GiB GTX 1660 Ti bound 1.6-6 GiB of vertex ranges a frame from host memory in fights, and the
+// GPU took 20-31 ms a frame against about 1 ms in menus. Uniform blocks already come from vk_usnap.c's copies.
+enum { CACHE_AUTO = 3 };
 int vk_vertex_cache_active(void) {
-    if(cache_mode<0)cache_mode=rt_knob("VERTEX_CACHE","0");
-    return RT_KNOB_ON(cache_mode);
+    if(cache_mode<0){
+        const char *e=cfg_get("TOTK_VERTEX_CACHE");
+        cache_mode=!e || !*e || !strcmp(e,"auto") ? CACHE_AUTO : rt_knob("VERTEX_CACHE","0");
+    }
+    if(cache_mode!=CACHE_AUTO)return RT_KNOB_ON(cache_mode);
+    static int announced;
+    uint64_t refused=vk_mem_mirror_budget_refused();
+    if(refused && !announced){
+        announced=1;
+        rt_log("vertex-cache: on (auto): %.1f MiB of buffer-bound pools stay in host memory for the VRAM budget; "
+               "vertex streams of up to %llu MiB are snapshotted into VRAM (TOTK_VERTEX_CACHE=0 turns it off)",
+               refused/1048576.0,(unsigned long long)(VERTEX_MAX_RANGE>>20));
+    }
+    return refused!=0;
 }
 
 void vk_vertex_cache_written(void) { if(cache_mode>0)__atomic_add_fetch(&gpu_epoch, 1, __ATOMIC_RELAXED); }
 void vk_vertex_cache_buffer_written(const VkMemSpan *span,uint64_t size) {
-    if(cache_mode<=0 || !size)return;
+    if(cache_mode<=0 || !size || !bytes)return;   // no live entry to invalidate
     if(!span || !span->buffer || span->offset>UINT64_MAX-size){vk_vertex_cache_written();return;}
     // Compare resolved buffer offsets, not guest virtual addresses: aliases of
     // the same imported storage must invalidate each other too. Bind-time
@@ -101,14 +120,16 @@ int vk_vertex_cache_prepare(VkExec *ex,uint32_t streams) {
     if(ex && ex->fence && active)for(unsigned b=0;b<16;b++){
         if(!(streams&(1u<<b)))continue;
         uint64_t address=ex->vbuf[b].address,n=ex->vbuf[b].size;
+        if(address && n<4096)skip_small++;
+        if(n>VERTEX_MAX_RANGE)skip_large++;
         if(!address || n<4096 || n>VERTEX_MAX_RANGE || (address&3) || (n&3) || address>UINT64_MAX-n)continue;
         VkMemSpan span;VkMemInspect backing;
         if(!vk_mem_resolve(address,n,&span) || !span.pool || !span.buffer || span.avail<n || (span.offset&3))continue;
         VK_MEM_USE(span);
         if(!vk_mem_inspect(address,n,&backing) || backing.pool_kind!=VK_MEM_INSPECT_POOL_IMPORT ||
-            backing.mirror_state==VK_MEM_INSPECT_MIRROR_ON || !backing.storage_serial)continue;
-        if(vk_texture_cpu_stale(address,n))continue; // a texture's newer image is not represented by this buffer
-        VertexEntry *e=entry_for(address,n,backing.storage_serial,span.buffer,span.offset);if(!e)continue;
+            backing.mirror_state==VK_MEM_INSPECT_MIRROR_ON || !backing.storage_serial){skip_mirrored++;continue;}
+        if(vk_texture_cpu_stale(address,n)){skip_stale++;continue;} // a texture's newer image is not represented by this buffer
+        VertexEntry *e=entry_for(address,n,backing.storage_serial,span.buffer,span.offset);if(!e){skip_full++;continue;}
         uint64_t epoch=__atomic_load_n(&gpu_epoch,__ATOMIC_RELAXED);
         uint32_t now=e->cpu_generation;
         int changed=e->checked_fence!=ex->fence ? vk_mem_changed(address,n,e->cpu_generation,&now) : 0;
@@ -133,16 +154,21 @@ int vk_vertex_cache_prepare(VkExec *ex,uint32_t streams) {
     if(cache_mode && frame/600!=last_log){
         last_log=frame/600;
         VmaStatistics stats={0};if(pool)vmaGetPoolStatistics(vk_ctx()->vma,pool,&stats);
-        rt_log("vertex-cache: frame=%llu live_mib=%.1f reserved_mib=%.1f allocated_mib=%.1f hits=%llu copies=%llu copied_mib=%.1f evictions=%llu",
+        rt_log("vertex-cache: frame=%llu live_mib=%.1f reserved_mib=%.1f allocated_mib=%.1f hits=%llu copies=%llu copied_mib=%.1f evictions=%llu "
+            "skipped: small=%llu large=%llu mirrored_or_device=%llu texture_stale=%llu no_room=%llu",
             (unsigned long long)frame,bytes/1048576.0,stats.blockBytes/1048576.0,stats.allocationBytes/1048576.0,
             (unsigned long long)hits,(unsigned long long)copies,
-            copied_bytes/1048576.0,(unsigned long long)evictions);
+            copied_bytes/1048576.0,(unsigned long long)evictions,(unsigned long long)skip_small,
+            (unsigned long long)skip_large,(unsigned long long)skip_mirrored,(unsigned long long)skip_stale,
+            (unsigned long long)skip_full);
+        skip_small=skip_large=skip_mirrored=skip_stale=skip_full=0;
     }
     return copied;
 }
 void vk_vertex_cache_shutdown(void) {
     for(unsigned i=0;i<VERTEX_ENTRIES;i++)drop_entry(&entries[i]);
     memset(prepared,0,sizeof prepared);bytes=sequence=hits=copies=copied_bytes=evictions=0;generation++;
+    skip_small=skip_large=skip_mirrored=skip_stale=skip_full=0;
 }
 void vk_vertex_cache_pool_shutdown(void) {
     // Called only after device idle and vk_memory's deferred buffers have been

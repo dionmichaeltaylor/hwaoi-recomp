@@ -393,10 +393,11 @@ static int child_start(Svc *v) {
     return 1;
 }
 
-// One line out, one line in (no newline in the reply). 0 when the pipe broke.
-static int child_exchange_raw(Svc *v, const char *line, char *reply, size_t reply_size) {
+// One line out, one line in (no newline in the reply). 0 when the pipe broke. count: a translation request (n_requests;
+// gfx_shader_set_geometry_host refuses changes after the first), not the start-up ping of gfx_shader_prestart.
+static int child_io(Svc *v, const char *line, char *reply, size_t reply_size, int count) {
     if (!v->child && !child_start(v)) return 0;
-    plat_inc64(&n_requests);
+    if (count) plat_inc64(&n_requests);
     size_t n = strlen(line);
     if (!plat_child_write(v->child, line, n)) return 0;
     if (!plat_child_write(v->child, "\n", 1)) return 0;
@@ -416,6 +417,10 @@ static int child_exchange_raw(Svc *v, const char *line, char *reply, size_t repl
         if (got <= 0) return 0;
         v->in_len += (size_t)got;
     }
+}
+
+static int child_exchange_raw(Svc *v, const char *line, char *reply, size_t reply_size) {
+    return child_io(v, line, reply, reply_size, 1);
 }
 
 static int child_exchange(Svc *v, const char *line, char *reply, size_t reply_size) {
@@ -512,6 +517,51 @@ static void svc_set_limit(int n) {
     for (int i = 0; i < k; i++) stop[i]->busy = 0;
     plat_mutex_unlock(&S.lock);
     plat_cond_broadcast(&S.freed);
+}
+
+// Translator children started ahead of their first use. A child is a .NET process: the first one-shot draw that needed
+// a new shader waited 758 ms in the field while the render thread started one (the next waits, on running children,
+// were 20-150 ms). gfx_shader_prestart starts the background limit plus the render thread's spare child on a
+// below-normal-priority thread and waits for each to answer one line ("{}" is not a job: the reply is "fail ?"), so
+// that start-up happens at boot instead of in a frame. TOTK_XLATE_PRESTART=0 leaves them to start on first use.
+static void prestart_main(void *arg) {
+    (void)arg;
+    plat_thread_priority(PLAT_PRIO_BELOW_NORMAL);
+    uint64_t t0 = plat_now_ms();
+    plat_mutex_lock(&S.lock);
+    if (!S.limit) S.limit = svc_runtime_limit();
+    int want = S.limit + SVC_SPARE, started = 0, failed = 0;
+    plat_mutex_unlock(&S.lock);
+    for (int k = 0; k < want; k++) {
+        Svc *v = NULL;
+        plat_mutex_lock(&S.lock);
+        if (svc_used() < want)
+            for (int i = 0; i < MAX_SVC && !v; i++)
+                if (!S.s[i].busy && !S.s[i].child) v = &S.s[i];
+        if (v) v->busy = 1;
+        plat_mutex_unlock(&S.lock);
+        if (!v) break;                                     // the rest are running already (or in use)
+        char reply[512];
+        if (child_io(v, "{}", reply, sizeof reply, 0)) started++;
+        else if (v->child) child_stop(v), failed++;
+        else failed++;
+        plat_mutex_lock(&S.lock);
+        v->busy = 0;
+        plat_mutex_unlock(&S.lock);
+        plat_cond_broadcast(&S.freed);
+    }
+    rt_log("gfx_shader: %d translator processes started ahead of use in %.0f ms%s", started,
+           (double)(plat_now_ms() - t0), failed ? " (some failed to start; they start on first use)" : "");
+}
+
+void gfx_shader_prestart(void) {
+    static volatile int32_t once;
+    const char *e = cfg_get("TOTK_XLATE_PRESTART");
+    if ((e && !strcmp(e, "0")) || plat_inc32(&once) != 1) return;
+    paths();
+    if (!xlate_exe[0] || !file_exists(xlate_exe)) return;   // child_start logs a missing translator on first use
+    if (!plat_thread_spawn(prestart_main, NULL, "xlate prestart", 0))
+        rt_log("gfx_shader: cannot start the translator pre-start thread; children start on first use");
 }
 
 // One request on a child; a dead child is restarted once. 0 when the translator is unavailable. The caller has given

@@ -235,6 +235,7 @@ void vk_mem_pick(VkMemSpan *sp);
 #define VK_MEM_USE(sp) do { if (vk_mirror_on && (sp).pool) vk_mem_use(&(sp)); } while (0)
 #define VK_MEM_PICK(sp) do { if (vk_mirror_on && (sp).pool) vk_mem_pick(&(sp)); } while (0)
 void vk_mem_gpu_wrote(const VkMemSpan *sp, uint64_t size);
+uint64_t vk_mem_mirror_budget_refused(void);   // bytes of buffer-bound pools left imported for the VRAM budget
 void vk_vertex_cache_written(void);       // potential GPU buffer writes invalidate read-only vertex snapshots
 // Uniform blocks as of the submit call (vk_usnap.c): vk_exec_record copies the uniform ranges a submission binds before
 // it records, ubo bindings take the copy (0: not copied, bind memory), GPU writes of the replay drop the copies they touch.
@@ -279,6 +280,9 @@ int vk_mem_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now);
 // The same answer from per-epoch write-watch snapshots of 2 MiB regions: no system call once the regions were queried in
 // this epoch (a guest submission). For checks that may see writes made during the epoch one epoch late.
 int vk_mem_changed_snap(uint64_t addr, uint64_t size, uint32_t since, uint32_t epoch, uint32_t *now);
+// After either answered 1: bits[i] = 1 for each 4 KiB page i of the range (page 0 holds addr) written after since, up
+// to nbits pages; returns the number marked. Reads only what the check observed.
+uint64_t vk_mem_changed_pages(uint64_t addr, uint64_t size, uint32_t since, uint8_t *bits, uint64_t nbits);
 void vk_mem_snap_stats(uint64_t *checks, uint64_t *calls, uint64_t *untracked);   // since the last call
 
 // Upload batch: one command buffer on gfx_queue that texture uploads and texel copies record into. begin/end bracket

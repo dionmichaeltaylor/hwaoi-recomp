@@ -37,6 +37,8 @@ static uint64_t storage_lifetime=1;static uint32_t cpu_gen=1;
 static int changed_policy,texture_stale,mirror_active,backed=1,ab_phase=1;
 int vk_mirror_on;uint32_t rt_trace;GfxStats gfx_counters;
 int rt_knob(const char *name,const char *def){CHECK(!strcmp(name,"VERTEX_CACHE")&&!strcmp(def,"0"));return 2;}
+const char *cfg_get(const char *name){CHECK(!strcmp(name,"TOTK_VERTEX_CACHE"));return "ab";}
+uint64_t vk_mem_mirror_budget_refused(void){return 0;}
 int rt_ab(void){return ab_phase;}
 int vk_mem_resolve(uint64_t a,uint64_t n,VkMemSpan *out){
  if(!backed||a<0x10000000||a-0x10000000>source_bytes||n>source_bytes-(a-0x10000000))return 0;

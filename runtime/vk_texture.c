@@ -751,6 +751,130 @@ static void upload(Tex *e) {
     perf_end(PERF_TEX, p0);
 }
 
+// ---- partial re-uploads
+// A texture the CPU rewrites in part every frame was uploaded whole each time: in the HWAoI field one 6.25 MiB texture
+// went up 60 times a second (375 MiB/s, about 1-1.6 ms of render thread per frame) while the write watch found 80-240
+// written pages a frame in everything it covers. A single-level, single-layer 2D colour texture whose written pages lie
+// in at most half of its rows now gets only those rows: in block-linear storage a band of one block (8 << th GOB rows)
+// height across the full width is contiguous, so a page maps to one or two bands; linear storage maps a page to the rows
+// of its bytes. TOTK_TEX_PARTIAL=0 uploads whole textures again.
+enum { BAND_MAX = 64 };
+static int tex_partial = -1;
+static uint64_t ru_part_n, ru_part_bytes;   // tex_lock: partial re-uploads since the last perf line, and their bytes
+
+// The rows of one level to upload for the written pages: page i of bits covers [page0 + 4096 i, + 4096), page0 = addr
+// rounded down to 4 KiB. The level's bytes start at addr + lvl; band_bytes of storage hold band_rows rows (block rows
+// for compressed formats), rows in all. Ranges [y0, y1) go out in increasing order, touching ones merged. Returns how
+// many, or -1 when more than max are needed.
+static int changed_bands(uint64_t addr, uint64_t lvl, uint64_t band_bytes, uint32_t band_rows, uint32_t rows,
+                         const uint8_t *bits, uint64_t npages, uint32_t *y0, uint32_t *y1, int max) {
+    if (!band_bytes || !band_rows || !rows) return -1;
+    uint64_t start = addr + lvl, bands = ((uint64_t)rows + band_rows - 1) / band_rows, end = start + bands * band_bytes;
+    uint64_t page0 = addr & ~0xfffull;
+    int n = 0;
+    for (uint64_t i = 0; i < npages; i++) {
+        if (!bits[i]) continue;
+        uint64_t a = page0 + (i << 12), b = a + 4096;
+        if (a < start) a = start;
+        if (b > end) b = end;
+        if (b <= a) continue;
+        uint64_t b0 = (a - start) / band_bytes, b1 = (b - 1 - start) / band_bytes;
+        uint32_t lo = (uint32_t)(b0 * band_rows), hi = (uint32_t)((b1 + 1) * band_rows < rows ? (b1 + 1) * band_rows : rows);
+        if (n && lo <= y1[n - 1]) {
+            if (hi > y1[n - 1]) y1[n - 1] = hi;
+            continue;
+        }
+        if (n == max) return -1;
+        y0[n] = lo, y1[n] = hi, n++;
+    }
+    return n;
+}
+
+// Uploads only the rows of e that the pages written after since touch; 0 when e does not qualify or too much of it
+// changed (the caller then uploads it whole).
+static int upload_partial(Tex *e, uint32_t since) {
+    if (tex_partial < 0) tex_partial = strcmp(cfg_value("TOTK_TEX_PARTIAL"), "0") != 0;
+    const tex_t *t = &e->t;
+    const nvn_texdesc *d = &t->d;
+    if (!tex_partial || !e->uploaded || e->wt_n || !t->mem || e->f.astc_bw || e->f.expand_rgb) return 0;
+    if (e->pub.levels != 1 || e->pub.layers != 1 || d->samples > 1) return 0;
+    if (d->target != NVN_TEXTURE_TARGET_2D && d->target != NVN_TEXTURE_TARGET_RECTANGLE) return 0;
+    int bw, bh, bpb = nvn_fmt_bpb(d->format, &bw, &bh);
+    if (!bpb) return 0;
+    uint32_t row_bytes, rows, band_rows;
+    uint64_t lvl, band_bytes;
+    unsigned th = 0;
+    if (nvn_tex_is_linear(d)) {
+        row_bytes = (d->width + bw - 1) / bw * (uint32_t)bpb, rows = (d->height + bh - 1) / bh;
+        lvl = 0, band_bytes = nvn_tex_linear_stride(d), band_rows = 1;
+        if (band_bytes < row_bytes) return 0;
+    } else {
+        uint32_t slices, b;
+        unsigned td;
+        if (nvn_deswizzle_geom(d, 0, 0, &row_bytes, &rows, &slices, &lvl, &th, &td, &b) || slices != 1 || td) return 0;
+        band_bytes = (uint64_t)(row_bytes + 63) / 64 * (512ull << th), band_rows = 8u << th;
+    }
+    uint64_t addr = e->pub.addr, size = t->L.size, npages = ((addr + size + 0xfff) >> 12) - (addr >> 12);
+    uint8_t stack_bits[4096], *bits = npages <= sizeof stack_bits ? stack_bits : malloc((size_t)npages);
+    if (!bits) return 0;
+    uint32_t y0[BAND_MAX], y1[BAND_MAX];
+    int n = vk_mem_changed_pages(addr, size, since, bits, npages) ?
+            changed_bands(addr, lvl, band_bytes, band_rows, rows, bits, npages, y0, y1, BAND_MAX) : -1;
+    if (bits != stack_bits) free(bits);
+    if (n <= 0) return 0;
+    uint64_t changed = 0;
+    for (int i = 0; i < n; i++) changed += y1[i] - y0[i];
+    if (changed * 2 > rows) return 0;
+    uint64_t p0 = perf_begin(), u0 = kern_now_ns(), total = 0;
+    VkBufferImageCopy rg[BAND_MAX];
+    for (int i = 0; i < n; i++) {
+        uint32_t h = (y1[i] - y0[i]) * (uint32_t)bh, top = y0[i] * (uint32_t)bh;
+        if (top + h > d->height) h = d->height - top;
+        rg[i] = (VkBufferImageCopy){.bufferOffset = total, .bufferRowLength = row_bytes / (uint32_t)bpb * (uint32_t)bw,
+                                    .bufferImageHeight = (y1[i] - y0[i]) * (uint32_t)bh,
+                                    .imageSubresource = {e->pub.aspect, 0, 0, 1}, .imageOffset = {0, (int32_t)top, 0},
+                                    .imageExtent = {d->width, h, 1}};
+        total += ((uint64_t)row_bytes * (y1[i] - y0[i]) + 15) & ~15ull;
+    }
+    VkCommandBuffer cb = vk_upload_begin();
+    VkBuffer sb;
+    uint8_t *stg = vk_staging(total, &sb, NULL);
+    const uint8_t *mem = t->mem;
+    for (int i = 0; i < n; i++) {
+        uint8_t *dst = stg + rg[i].bufferOffset;
+        uint32_t nr = y1[i] - y0[i];
+        if (nvn_tex_is_linear(d)) {
+            for (uint32_t r = 0; r < nr; r++) memcpy(dst + (size_t)r * row_bytes, mem + (y0[i] + r) * band_bytes, row_bytes);
+        } else {
+            // y0 is a multiple of the band height, so the band starts a whole block row in; nvn_bl_offset uses rows
+            // only for slices, and there is one.
+            tex_bl_copy((uint8_t *)mem + lvl + (uint64_t)(y0[i] / band_rows) * band_bytes, dst, row_bytes, row_bytes, nr,
+                        1, th, 0, 1);
+        }
+    }
+    barrier(cb, ALL_RW, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    vkCmdCopyBufferToImage(cb, sb, e->pub.image, VK_IMAGE_LAYOUT_GENERAL, (uint32_t)n, rg);
+    barrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, ALL_RW);
+    vk_upload_end();
+    uint64_t dt = kern_now_ns() - u0;
+    n_reuploads++, perf_count(PERF_CNT_TEX_REUP);
+    ru_n++, ru_bytes += total, ru_ns += dt, ru_part_n++, ru_part_bytes += total;
+    e->n_up++;
+    perf_end(PERF_TEX, p0);
+    return 1;
+}
+
+// A texture that goes up again and again: named once per REUP_NAMED uploads (TOTK_TRACE=perf), so a hot one can be
+// traced to what writes it.
+enum { REUP_NAMED = 600 };
+static void name_hot(const Tex *e) {
+    static volatile int32_t named;
+    if (!(rt_trace & RT_TRACE_PERF) || e->n_up % REUP_NAMED || plat_inc32(&named) > 32) return;
+    rt_log("perf: texture %#llx fmt %#x %ux%u target %d levels %u, %.1f KiB, %s: uploaded %u times",
+           (unsigned long long)e->pub.addr, e->t.d.format, e->t.d.width, e->t.d.height, e->t.d.target, e->pub.levels,
+           e->t.L.size / 1024.0, nvn_tex_is_linear(&e->t.d) ? "linear" : "block-linear", e->n_up);
+}
+
 // Whether e's storage fills no 4 KiB page of its own, so the write tracking can only see writes to pages it shares.
 static int fills_no_page(const Tex *e) {
     return ((e->pub.addr + e->t.L.size) & ~0xfffull) <= ((e->pub.addr + 0xfff) & ~0xfffull);
@@ -789,11 +913,13 @@ static void make_fresh(Tex *e) {
         upload(e);
         return;
     }
-    uint32_t now;
-    int ch = vk_mem_changed(e->pub.addr, size, e->wgen, &now);
+    uint32_t now, since = e->wgen;
+    int ch = vk_mem_changed(e->pub.addr, size, since, &now);
     e->wgen = now;
     e->last_ch = ch;
-    if (ch) upload(e);   // 1 written, -1 not tracked: both upload again
+    if (!ch) return;   // 1 written, -1 not tracked: both upload again; written pages alone where upload_partial can
+    if (ch != 1 || !upload_partial(e, since)) upload(e);
+    name_hot(e);
 }
 
 // make_fresh for draw bindings: the page check answers from this submission's write-watch snapshot (vk_memory.c
@@ -801,13 +927,15 @@ static void make_fresh(Tex *e) {
 // after it, during this replay) keeps its write-watch bit and is caught by the next submission's snapshot.
 static void make_fresh_snap(Tex *e) {
     if (!e->pub.mirrored || e->pub.gpu_owned) return;
-    uint32_t now;
+    uint32_t now, since = e->uploaded ? e->wgen : 0;
     n_checks++;
-    int ch = vk_mem_changed_snap(e->pub.addr, e->t.L.size, e->uploaded ? e->wgen : 0, submit_epoch, &now);
+    int ch = vk_mem_changed_snap(e->pub.addr, e->t.L.size, since, submit_epoch, &now);
     e->wgen = now;
     if (!e->uploaded) { upload(e); return; }
     e->last_ch = ch;
-    if (ch) upload(e);
+    if (!ch) return;
+    if (ch != 1 || !upload_partial(e, since)) upload(e);
+    name_hot(e);
 }
 
 // ---------------------------------------------------------------- aliases (TOTK_TEX_ALIAS)
@@ -1228,10 +1356,12 @@ void vk_texture_new_submit(void) {
                (unsigned long long)f * 60, (unsigned long long)n_alias_copied, (unsigned long long)n_alias_upload,
                (unsigned long long)n_alias_uninit);
         n_alias_copied = n_alias_upload = n_alias_uninit = 0;
-        rt_log("perf: frame %llu: texture re-uploads %llu (%.1f MiB, %.2f ms), after WriteTexels %llu (%.1f MiB, %.2f ms)",
+        rt_log("perf: frame %llu: texture re-uploads %llu (%.1f MiB, %.2f ms), after WriteTexels %llu (%.1f MiB, %.2f ms), "
+               "written rows only %llu (%.1f MiB)",
                (unsigned long long)f * 60, (unsigned long long)ru_n, ru_bytes / 1048576.0, ru_ns / 1e6,
-               (unsigned long long)ru_wt_n, ru_wt_bytes / 1048576.0, ru_wt_ns / 1e6);
-        ru_n = ru_bytes = ru_ns = ru_wt_n = ru_wt_bytes = ru_wt_ns = 0;
+               (unsigned long long)ru_wt_n, ru_wt_bytes / 1048576.0, ru_wt_ns / 1e6,
+               (unsigned long long)ru_part_n, ru_part_bytes / 1048576.0);
+        ru_n = ru_bytes = ru_ns = ru_wt_n = ru_wt_bytes = ru_wt_ns = ru_part_n = ru_part_bytes = 0;
         uint64_t ck, calls, untr;
         vk_mem_snap_stats(&ck, &calls, &untr);
         rt_log("perf: frame %llu: binding storage checks %llu (texture %llu), write-watch snapshot queries %llu, untracked %llu",

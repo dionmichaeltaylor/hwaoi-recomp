@@ -118,6 +118,12 @@ void perf_replay(uint64_t t0) {
 
 static volatile int64_t counts[PERF_CNT_N];   // running totals: the perf log and the flight recorder take differences
 
+static volatile int64_t io_ns, io_bytes;   // since the last present
+void perf_io_add(uint64_t ns, uint64_t bytes) {
+    plat_add64(&io_ns, (int64_t)ns);
+    plat_add64(&io_bytes, (int64_t)bytes);
+}
+
 void perf_count(int kind) {
     if (__atomic_load_n(&perf_on, __ATOMIC_RELAXED)) plat_inc64(&counts[kind]);
 }
@@ -361,6 +367,7 @@ void perf_present(uint64_t frame) {
     kern_core_diag_frame(frame, d);
     runtime_memory_line(frame);
     if (flight_on) flight_frame(frame, now, d, frame_ns, counts);
+    int64_t fio_ns = plat_xchg64(&io_ns, 0), fio_bytes = plat_xchg64(&io_bytes, 0);   // this frame's RomFS reads
     if (!(rt_trace & RT_TRACE_PERF)) {
         memset(frame_ns, 0, sizeof frame_ns);
         last = now;
@@ -376,10 +383,11 @@ void perf_present(uint64_t frame) {
         n++;
         if (d > max) max = d, memcpy(worst_ns, frame_ns, sizeof worst_ns);
         if (d >= slow_ns)
-            rt_log("perf: slow frame %llu: %.1f ms; blocked pipeline %.1f xlate %.1f texture %.1f astc %.1f fence %.1f pacing %.1f",
+            rt_log("perf: slow frame %llu: %.1f ms; blocked pipeline %.1f xlate %.1f texture %.1f astc %.1f fence %.1f pacing %.1f; "
+                   "romfs reads %.1f thread-ms (%.1f MiB)",
                    (unsigned long long)frame, d / 1e6, frame_ns[PERF_PIPE] / 1e6, frame_ns[PERF_XLATE] / 1e6,
                    frame_ns[PERF_TEX] / 1e6, frame_ns[PERF_ASTC] / 1e6, frame_ns[PERF_FENCE] / 1e6,
-                   frame_ns[PERF_PACE] / 1e6);
+                   frame_ns[PERF_PACE] / 1e6, fio_ns / 1e6, fio_bytes / 1048576.0);
     }
     memset(frame_ns, 0, sizeof frame_ns);
     last = now;
