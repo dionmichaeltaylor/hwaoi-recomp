@@ -1,5 +1,30 @@
 # Live bring-up ledger — 2026-11-06
 
+## December 11 (later): vertex cache off, and a partial VRAM mirror (untested in game)
+
+A run with `vertex_cache = 0` in hwaoi.ini logged no vertex-cache line, so the setting took. Over 223 windows it
+averaged 49 FPS (36% of windows under 40) and 11.0 ms GPU time a frame, with fights still at the December 10 level
+(GPU over 25 ms in 33% of windows, up to 40.8 ms). The run of 300-760 ms frames when gameplay starts after a movie
+came back (frames 8796-8806), so it was not the vertex cache. A new 3.06 s frame at 7458 had the renderer idle and
+the scheduler line shows a preemption request that took 3,037 ms to release; not investigated yet.
+
+Partial VRAM mirror (vk_memory.c, "partial VRAM mirror"): a pool the whole mirror refuses for the VRAM budget gets a
+sparse buffer over its imported range at the same offsets. The 2 MiB regions draws bind most are bound to device
+memory, up to 8 a submission, every fourth submission, while VRAM in use stays under 3/4 of the budget; regions are
+never evicted. Vertex, index and read-only descriptor bindings whose whole range is resident read the sparse buffer
+(`VK_MEM_USE_N`); everything else (writes, copies, fills, unsized bindings) keeps the imported buffer, so the GPU never
+writes the sparse buffer. CPU writes reach resident regions as in the whole mirror (write-watch pages and flushed
+ranges, per submission). A GPU write through the imported buffer makes the regions it touches unusable until a
+submission at least 8 later recopies them whole. A bind signals a semaphore the next replay submission waits for, so
+the CPU never waits. `TOTK_MIRROR_PARTIAL=0` turns it off. With TOTK_TRACE=perf a `mem: partial mirror` line reports
+what is in VRAM and how many reads were served from it.
+
+Tests: test_partial_mirror_select.py (region spans, the usable check, the hottest-first pick against a reference, at
+O0/O2; dropping the written check or the quiet check fails it) and test_partial_mirror_sparse.py (the same Vulkan
+sequence on Mesa lavapipe under the Khronos validation layer: sparse buffer, binds signalling a semaphore the submit
+waits for, whole-region and page copies, read back; dropping the page copy fails it). That test checks the API use,
+not vk_memory.c itself. Nothing here has run on an NVIDIA GPU or in the game yet.
+
 ## December 11: first in-game run of the December 10 changes (GTX 1660 Ti, TOTK_TRACE=perf)
 
 A 5,460-frame run (about 2.5 minutes, ending in a fight) logged every new marker, so the changes were live.

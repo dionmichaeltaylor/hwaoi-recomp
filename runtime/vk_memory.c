@@ -70,6 +70,18 @@ typedef struct PoolRec {
     uint8_t *smap;                     // its mapping; offsets as in buf (from import_lo)
     uint32_t sgen;                     // gen_lock: every page write stamped up to this generation is in the shadow
     volatile uint8_t stouched;         // on the touched list: the GPU may use it in the submission being recorded
+    // Partial VRAM mirror (a POOL_IMPORT the whole mirror refused for the VRAM budget, "partial VRAM mirror" below):
+    // a sparse buffer over [import_lo, import_hi) at the same offsets, with the 2 MiB regions draws read most bound to
+    // device memory. mstate stays MS_REFUSED: buf is what every other path (writes included) uses. Replay thread only,
+    // except that vk_pool_fini takes it off plist under pool_lock.
+    VkBuffer pbuf;
+    VmaAllocation *preg;               // per region: its device memory, NULL while not resident
+    uint32_t *pheat;                   // per region: 4 KiB units bound to draws since the last decay
+    uint32_t *pstale;                  // per region: submission of the last GPU write through buf, 0 none since its copy
+    uint32_t pn, pres;                 // regions, resident regions
+    uint32_t psub;                     // the last submission that synced it
+    uint32_t pgen;                     // gen_lock: CPU writes stamped up to this are in its resident regions (or queued)
+    uint32_t pmtb;                     // the sparse buffer's memoryTypeBits
 } PoolRec;
 
 static void mirror_forget(PoolRec *r);   // pool_lock exclusive: off the mirrored list
@@ -79,6 +91,9 @@ static void shadow_touch(PoolRec *r);
 static void shadow_forget(PoolRec *r);
 static void mirror_retiring(PoolRec *r);  // vk_pool_fini: kept until mirror_retire (or vk_mem_shutdown)
 static void mirror_retire(void *arg);    // completion thread: destroys a finalized mirrored pool's record
+static void partial_forget(PoolRec *r);  // pool_lock exclusive: off the partially mirrored list
+static void partial_destroy(VkCtx *c, PoolRec *r);
+static void partial_create(PoolRec *r);  // replay: after the whole mirror was refused for the VRAM budget
 static void grow(void **arr, int *cap, size_t elem);
 
 static PlatMutex pool_lock = PLAT_MUTEX_INIT;
@@ -242,6 +257,7 @@ static PoolRec *phys_find(const pool_t *key) {
 
 static void destroy_rec(VkCtx *c, PoolRec *r) {
     if (r->mbuf) vmaDestroyBuffer(c->vma, r->mbuf, r->malloc_);
+    if (r->pbuf) partial_destroy(c, r);
     if (r->salloc) vmaDestroyBuffer(c->vma, r->buf, r->salloc), r->buf = VK_NULL_HANDLE;
     if (r->buf) vkDestroyBuffer(c->device, r->buf, NULL);
     if (r->mem) vkFreeMemory(c->device, r->mem, NULL);
@@ -319,6 +335,7 @@ void vk_pool_fini(pool_t *p) {
     __atomic_add_fetch(&pool_gen, 1, __ATOMIC_RELEASE);
     PoolRec *r = had ? e.buf : NULL;
     if (r && r->mstate == MS_ON) mirror_forget(r);
+    if (r && r->pbuf) partial_forget(r);
     if (r && r->kind == POOL_PHYS) {
         for (int i = 0; i < nphys; i++)
             if (phys_list[i] == r) { phys_list[i] = phys_list[--nphys]; break; }
@@ -349,7 +366,7 @@ void vk_pool_fini(pool_t *p) {
     vk_mem_collect();
     // A mirrored pool's record and buffers outlive the submission being recorded, whose sync copies and write-backs may
     // name them (the game frees a pool only once the GPU is done with it, but its CPU writes may still be queued).
-    if (r->mbuf) mirror_retiring(r), vk_completion_add(vk_sync_issued() + 1, mirror_retire, r);
+    if (r->mbuf || r->pbuf) mirror_retiring(r), vk_completion_add(vk_sync_issued() + 1, mirror_retire, r);
     else destroy_rec(c, r);
 }
 
@@ -1411,7 +1428,7 @@ static int copy_ranges(VkCommandBuffer cb, MRange *a, int n, int to_mirror, uint
             mregions[k++] = (VkBufferCopy){lo, lo, hi - lo};
         }
         if (!k) continue;
-        if (to_mirror) vkCmdCopyBuffer(cb, r->buf, r->mbuf, (uint32_t)k, mregions);
+        if (to_mirror) vkCmdCopyBuffer(cb, r->buf, r->pbuf ? r->pbuf : r->mbuf, (uint32_t)k, mregions);
         else vkCmdCopyBuffer(cb, r->mbuf, r->buf, (uint32_t)k, mregions);
         rec++;
         for (int j = 0; j < k; j++) *bytes += mregions[j].size;
@@ -1481,7 +1498,9 @@ static void mirror_create(PoolRec *r) {
         char why[128];
         snprintf(why, sizeof why, "its %.1f MiB mirror does not fit the VRAM budget (%.0f of %.0f MiB in use)",
                  n / 1048576.0, used / 1048576.0, budget / 1048576.0);
-        return refuse(r, MR_BUDGET, why);
+        refuse(r, MR_BUDGET, why);
+        partial_create(r);
+        return;
     }
     double commit_available;
     if (!mirror_commit_room(n, &commit_available)) {
@@ -1593,6 +1612,347 @@ static void mirror_sync(PoolRec *r) {
     mrep.sync_t += qpc() - t0;
 }
 
+// ---------------------------------------------------------------- partial VRAM mirror
+// A pool whose whole mirror does not fit the VRAM budget (a 4655 MiB CPU_UNCACHED|GPU_CACHED|COMPRESSIBLE pool on a
+// 6 GiB GTX 1660 Ti) stays imported, and every draw reads its vertices and indices over PCIe: fight GPU time followed
+// the 1.6-6.1 GiB of vertex ranges bound a frame there (20-31 ms against about 1 ms in menus) while 2.3+ GiB of VRAM
+// stayed free. Such a pool gets a sparse buffer over its imported range, at the same offsets; the 2 MiB regions draws
+// bind most are bound to device memory, a few per submission, while the VRAM in use stays under three quarters of the
+// budget. Regions are never evicted (the pool's record frees them).
+// - Reads only: a vertex or index binding, or a buffer descriptor the shader does not write, whose whole range lies in
+//   resident regions uses the sparse buffer (vk_mem_use_n). Everything else uses buf: unsized and written bindings,
+//   copies, fills and updates (vk_mem_pick), so the GPU never writes the sparse buffer and guest memory stays current.
+// - CPU -> VRAM: as the whole mirror (mirror_sync), but for resident regions only: the write-watch snapshots of their
+//   2 MiB regions, every page stamped after pgen, and the flushed ranges, copied in the prologue of the part.
+// - GPU writes through buf (vk_mem_gpu_wrote) mark the regions they touch: those are not used again until a submission
+//   at least PART_QUIET later recopies them whole (one written in every submission is never recopied), so no draw
+//   of the writing submission or of the next few reads a copy older than the write.
+// - A region becomes resident at the start of a submission (partial_promote): memory bound with vkQueueBindSparse,
+//   which signals a semaphore the submission's first vkQueueSubmit2 waits for (vk_mem_bind_wait: no CPU wait), and its
+//   whole range copied in the prologue of that first part.
+// TOTK_MIRROR_PARTIAL=0 turns it off (the pool stays imported, as before).
+#define PART_SHIFT 21
+#define PART_BYTES (1ull << PART_SHIFT)
+#define PART_PROMOTE_MAX 8             // regions bound per submission: 16 MiB copied over PCIe at most
+#define PART_PASS_EVERY 4              // submissions between promotion passes
+#define PART_DECAY_EVERY 64            // passes between heat halvings
+#define PART_MIN_HEAT 16               // 4 KiB units: at least 64 KiB bound since the last decay
+#define PART_QUIET 8                   // submissions without a GPU write before a region is recopied or promoted
+static int part_mode = -1;             // replay: -1 undecided, 0 off, 1 on
+static int part_broken;                // replay: a bind failed; no more promotions
+static PoolRec **plist;                // pool_lock: partially mirrored pools
+static int npl, cpl;
+static VkSemaphore part_sem;           // binary: signalled by a bind, waited for by the next replay submission
+static int part_sem_pending;           // replay: a bind signalled it and no submission waited yet
+static volatile int64_t part_res_bytes;
+static uint64_t part_promoted, part_dev, part_host, part_stale;   // replay: since the last summary
+
+// Regions [*first, *last] that [off, off + size) overlaps; size > 0.
+static void part_span(uint64_t off, uint64_t size, uint32_t *first, uint32_t *last) {
+    *first = (uint32_t)(off >> PART_SHIFT);
+    *last = (uint32_t)((off + size - 1) >> PART_SHIFT);
+}
+
+// A read of [off, off + size) can use the sparse buffer: every region it overlaps is resident and not GPU-written
+// since its copy.
+static int part_usable(const PoolRec *r, uint64_t off, uint64_t size) {
+    uint32_t a, b;
+    part_span(off, size, &a, &b);
+    if (b >= r->pn) return 0;
+    for (uint32_t j = a; j <= b; j++)
+        if (!r->preg[j] || r->pstale[j]) return 0;
+    return 1;
+}
+
+// The regions most bound since the last decay that are not resident, hottest first, at most max: their indices into
+// out. Skips regions GPU-written in the last PART_QUIET submissions and those under PART_MIN_HEAT.
+static int part_pick(const uint32_t *heat, const uint32_t *stale, const uint8_t *resident, uint32_t n, uint32_t sub,
+                     uint32_t *out, int max) {
+    int k = 0;
+    if (max <= 0) return 0;
+    for (uint32_t j = 0; j < n; j++) {
+        if (resident[j] || heat[j] < PART_MIN_HEAT || (stale[j] && sub - stale[j] < PART_QUIET)) continue;
+        int at;
+        if (k < max) at = k++;
+        else if (heat[j] > heat[out[max - 1]]) at = max - 1;
+        else continue;
+        while (at > 0 && heat[out[at - 1]] < heat[j]) { out[at] = out[at - 1]; at--; }
+        out[at] = j;
+    }
+    return k;
+}
+
+static int partial_supported(VkCtx *c) {
+    if (part_mode >= 0) return part_mode;
+    part_mode = 0;
+    const char *e = cfg_get("TOTK_MIRROR_PARTIAL");
+    if (e && !strcmp(e, "0")) return 0;
+    VkPhysicalDeviceFeatures f;
+    vkGetPhysicalDeviceFeatures(c->phys, &f);   // vk_device.c enables every supported core feature
+    uint32_t nq = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(c->phys, &nq, NULL);
+    VkQueueFamilyProperties *qp = calloc(nq ? nq : 1, sizeof *qp);
+    if (!qp) return 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(c->phys, &nq, qp);
+    int queue = c->gfx_family < nq && (qp[c->gfx_family].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT);
+    free(qp);
+    VkSemaphoreCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    if (!f.sparseBinding || !f.sparseResidencyBuffer || !queue ||
+        vkCreateSemaphore(c->device, &si, NULL, &part_sem) != VK_SUCCESS) {
+        rt_log("mem: partial VRAM mirror unavailable: sparseBinding %d, sparseResidencyBuffer %d, sparse binding on the "
+               "graphics queue %d", (int)f.sparseBinding, (int)f.sparseResidencyBuffer, queue);
+        return 0;
+    }
+    return part_mode = 1;
+}
+
+// Replay thread: after mirror_create refused the whole mirror for the VRAM budget.
+static void partial_create(PoolRec *r) {
+    VkCtx *c = vk_ctx();
+    if (r->kind != POOL_IMPORT || !r->buf || !partial_supported(c)) return;
+    uint64_t n = r->import_hi - r->import_lo, pn = (n + PART_BYTES - 1) >> PART_SHIFT;
+    uint64_t r0 = r->import_lo >> SNAP_SHIFT, r1 = (r->import_hi - 1) >> SNAP_SHIFT;
+    if (r1 >= SNAP_REGIONS || pn > UINT32_MAX || pn << PART_SHIFT > c->props.limits.sparseAddressSpaceSize) return;
+    plat_mutex_lock(&gen_lock);
+    mrep.sync_queries += snap_regions(r0, r1, mepoch);
+    int untracked = 0;
+    for (uint64_t k = r0; k <= r1; k++) untracked |= snap_untracked[k];
+    r->pgen = gen_now;   // a region's first copy is whole; later syncs take what was stamped since
+    plat_mutex_unlock(&gen_lock);
+    if (untracked) return;
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                             .flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT,
+                             .size = pn << PART_SHIFT, .usage = pool_usage(c), .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+    VkBuffer b;
+    if (vkCreateBuffer(c->device, &bi, NULL, &b) != VK_SUCCESS) return;
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(c->device, b, &req);
+    r->preg = calloc(pn, sizeof *r->preg);
+    r->pheat = calloc(pn, sizeof *r->pheat);
+    r->pstale = calloc(pn, sizeof *r->pstale);
+    if (!req.alignment || PART_BYTES % req.alignment || !r->preg || !r->pheat || !r->pstale) {
+        vkDestroyBuffer(c->device, b, NULL);
+        free(r->preg), free(r->pheat), free(r->pstale);
+        r->preg = NULL, r->pheat = NULL, r->pstale = NULL;
+        rt_log("mem: partial VRAM mirror unavailable for pool %#llx: sparse alignment %llu", (unsigned long long)r->lo,
+               (unsigned long long)req.alignment);
+        return;
+    }
+    r->pn = (uint32_t)pn, r->pmtb = req.memoryTypeBits;
+    plat_mutex_lock(&pool_lock);
+    if (npl == cpl) grow((void **)&plist, &cpl, sizeof *plist);
+    plist[npl++] = r;
+    r->pbuf = b;
+    plat_mutex_unlock(&pool_lock);
+    __atomic_add_fetch(&mirror_gen, 1, __ATOMIC_RELEASE);
+    rt_log("mem: pool %#llx+%#llx gets a partial VRAM mirror: the 2 MiB regions draws bind most move to VRAM, up to "
+           "%d a submission, while VRAM in use stays under 3/4 of the budget (TOTK_MIRROR_PARTIAL=0 turns it off)",
+           (unsigned long long)r->lo, (unsigned long long)r->size, PART_PROMOTE_MAX);
+}
+
+static void partial_forget(PoolRec *r) {
+    __atomic_add_fetch(&mirror_gen, 1, __ATOMIC_RELEASE);
+    for (int i = 0; i < npl; i++)
+        if (plist[i] == r) { plist[i] = plist[--npl]; break; }
+}
+
+static void partial_destroy(VkCtx *c, PoolRec *r) {
+    vkDestroyBuffer(c->device, r->pbuf, NULL);   // the GPU is done with it (vk_pool_fini, vk_mem_shutdown)
+    for (uint32_t j = 0; j < r->pn; j++)
+        if (r->preg[j]) vmaFreeMemory(c->vma, r->preg[j]), plat_add64(&part_res_bytes, -(int64_t)PART_BYTES);
+    free(r->preg), free(r->pheat), free(r->pstale);
+    r->pbuf = VK_NULL_HANDLE, r->preg = NULL, r->pheat = NULL, r->pstale = NULL, r->pn = r->pres = 0;
+}
+
+// Replay thread, at the start of a submission (vk_mem_mirror_begin): binds memory to the hottest regions and queues
+// their whole copies.
+static void partial_promote(void) {
+    static uint32_t passes;
+    if (part_mode != 1 || part_broken || part_sem_pending || msub % PART_PASS_EVERY) return;
+    int decay = ++passes % PART_DECAY_EVERY == 0;
+    VkCtx *c = vk_ctx();
+    uint64_t used, budget;
+    int exact;
+    int room = vk_mem_vram(&used, &budget, &exact) && used + PART_BYTES + budget / 4 <= budget
+                   ? (int)((budget - budget / 4 - used) >> PART_SHIFT) : 0;
+    PoolRec *pools[8];
+    int np = 0;
+    plat_mutex_lock_shared(&pool_lock);
+    for (int i = 0; i < npl && np < 8; i++) pools[np++] = plist[i];
+    plat_mutex_unlock_shared(&pool_lock);
+    // A record taken off plist meanwhile is destroyed only once the submission being recorded completes
+    // (vk_pool_fini's mirror_retire), so it stays valid here.
+    for (int i = 0; i < np; i++) {
+        PoolRec *r = pools[i];
+        if (room > 0) {
+            uint8_t *res = malloc(r->pn);
+            uint32_t pick[PART_PROMOTE_MAX];
+            int k = 0;
+            if (res) {
+                for (uint32_t j = 0; j < r->pn; j++) res[j] = r->preg[j] != NULL;
+                k = part_pick(r->pheat, r->pstale, res, r->pn, msub, pick, room < PART_PROMOTE_MAX ? room : PART_PROMOTE_MAX);
+                free(res);
+            }
+            VkSparseMemoryBind binds[PART_PROMOTE_MAX];
+            VmaAllocation got[PART_PROMOTE_MAX];
+            int nb = 0;
+            for (int q = 0; q < k; q++) {
+                VkMemoryRequirements req = {.size = PART_BYTES, .alignment = PART_BYTES, .memoryTypeBits = r->pmtb};
+                VmaAllocationCreateInfo ai = {.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT};
+                VmaAllocationInfo info;
+                if (vmaAllocateMemory(c->vma, &req, &ai, &got[nb], &info) != VK_SUCCESS) break;
+                binds[nb++] = (VkSparseMemoryBind){.resourceOffset = (uint64_t)pick[q] << PART_SHIFT, .size = PART_BYTES,
+                                                   .memory = info.deviceMemory, .memoryOffset = info.offset};
+            }
+            if (nb) {
+                VkSparseBufferMemoryBindInfo bb = {.buffer = r->pbuf, .bindCount = (uint32_t)nb, .pBinds = binds};
+                VkBindSparseInfo bs = {.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, .bufferBindCount = 1, .pBufferBinds = &bb,
+                                       .signalSemaphoreCount = 1, .pSignalSemaphores = &part_sem};
+                vk_queue_lock();
+                VkResult res2 = vkQueueBindSparse(c->gfx_queue, 1, &bs, VK_NULL_HANDLE);
+                vk_queue_unlock();
+                if (res2 != VK_SUCCESS) {
+                    for (int q = 0; q < nb; q++) vmaFreeMemory(c->vma, got[q]);
+                    part_broken = 1;
+                    rt_log("mem: partial VRAM mirror: vkQueueBindSparse failed (%d); no more regions move to VRAM", (int)res2);
+                    return;
+                }
+                part_sem_pending = 1;
+                np = i + 1;   // one bind (one semaphore signal) per submission: other pools wait for the next pass
+                for (int q = 0; q < nb; q++) {
+                    uint32_t j = (uint32_t)(binds[q].resourceOffset >> PART_SHIFT);
+                    r->preg[j] = got[q], r->pstale[j] = 0, r->pheat[j] = 0, r->pres++;
+                    range_add(&pend, &npend, &cpend, r, binds[q].resourceOffset, PART_BYTES);   // copy_ranges clips to the pool
+                }
+                room -= nb;
+                part_promoted += (uint64_t)nb;
+                plat_add64(&part_res_bytes, (int64_t)nb * (int64_t)PART_BYTES);
+                __atomic_add_fetch(&mirror_gen, 1, __ATOMIC_RELEASE);
+            }
+        }
+        if (decay)
+            for (uint32_t j = 0; j < r->pn; j++) r->pheat[j] >>= 1;
+    }
+}
+
+// Replay thread, the first read of this submission through the sparse buffer: queues the copies of what the CPU wrote
+// in resident regions since the last sync, and the whole copies of regions quiet for PART_QUIET submissions since a
+// GPU write.
+static void partial_sync(PoolRec *r) {
+    uint64_t t0 = qpc();
+    r->psub = msub;
+    plat_mutex_lock(&gen_lock);
+    uint64_t run0 = 0, run1 = 0;
+    int have = 0;
+    for (uint32_t j = 0; j < r->pn; j++) {   // snapshot the write-watch regions under resident ones, in merged runs
+        if (!r->preg[j]) continue;
+        uint64_t a = r->import_lo + ((uint64_t)j << PART_SHIFT), b = a + PART_BYTES;
+        if (b > r->import_hi) b = r->import_hi;
+        uint64_t k0 = a >> SNAP_SHIFT, k1 = (b - 1) >> SNAP_SHIFT;
+        if (have && k0 <= run1 + 1) { if (k1 > run1) run1 = k1; continue; }
+        if (have) mrep.sync_queries += snap_regions(run0, run1, mepoch);
+        run0 = k0, run1 = k1, have = 1;
+    }
+    if (have) mrep.sync_queries += snap_regions(run0, run1, mepoch);
+    uint32_t since = r->pgen;
+    for (uint32_t j = 0; j < r->pn; j++) {
+        if (!r->preg[j]) continue;
+        uint64_t off = (uint64_t)j << PART_SHIFT;
+        if (r->pstale[j]) {
+            if (msub - r->pstale[j] >= PART_QUIET)
+                range_add(&pend, &npend, &cpend, r, off, PART_BYTES), r->pstale[j] = 0;
+            continue;   // otherwise unusable; its next whole copy holds the CPU writes stamped meanwhile
+        }
+        uint64_t a = r->import_lo + off, b = a + PART_BYTES;
+        if (b > r->import_hi) b = r->import_hi;
+        for (uint64_t x = a; x < b; x += 1ull << GEN_PAGE_SHIFT) {
+            if ((x & ((1ull << SNAP_SHIFT) - 1)) == 0 || x == a) {   // skip write-watch regions with nothing newer
+                uint64_t k = x >> SNAP_SHIFT;
+                if (reg_max[k] <= since) {
+                    x = ((k + 1) << SNAP_SHIFT) - (1ull << GEN_PAGE_SHIFT);
+                    continue;
+                }
+            }
+            const uint32_t *ch = gen_chunk[x >> GEN_CHUNK_SHIFT];
+            if (ch && ch[(x >> GEN_PAGE_SHIFT) & (GEN_PER_CHUNK - 1)] > since)
+                range_add(&pend, &npend, &cpend, r, x - r->import_lo, 1ull << GEN_PAGE_SHIFT);
+        }
+    }
+    r->pgen = gen_now;
+    plat_mutex_unlock(&gen_lock);
+    plat_mutex_lock(&flush_lock);   // flushed ranges: resident, usable regions only (the rest is copied whole later)
+    for (int i = 0; i < r->nflush; i++) {
+        uint64_t lo = r->flush[i].lo - r->import_lo, hi = r->flush[i].hi - r->import_lo;
+        for (uint64_t x = lo; x < hi;) {
+            uint64_t j = x >> PART_SHIFT, end = (j + 1) << PART_SHIFT;
+            if (end > hi) end = hi;
+            if (j < r->pn && r->preg[j] && !r->pstale[j]) range_add(&pend, &npend, &cpend, r, x, end - x);
+            x = end;
+        }
+    }
+    r->nflush = 0;
+    plat_mutex_unlock(&flush_lock);
+    mrep.syncs++;
+    mrep.sync_t += qpc() - t0;
+}
+
+int vk_mem_bind_wait(VkSemaphoreSubmitInfo *out) {
+    if (!part_sem_pending) return 0;
+    part_sem_pending = 0;
+    *out = (VkSemaphoreSubmitInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = part_sem,
+                                   .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
+    return 1;
+}
+
+void vk_mem_use_n(VkMemSpan *sp, uint64_t size, int written) {
+    vk_mem_use(sp);
+    PoolRec *r = sp->pool;
+    if (!r->pbuf || written || !size || size > sp->avail) return;
+    uint32_t a, b;
+    part_span(sp->offset, size, &a, &b);
+    for (uint32_t j = a; j <= b && j < r->pn; j++) {   // heat: 4 KiB units of the range in each region, at least 1
+        uint64_t lo = (uint64_t)j << PART_SHIFT, hi = lo + PART_BYTES;
+        if (lo < sp->offset) lo = sp->offset;
+        if (hi > sp->offset + size) hi = sp->offset + size;
+        uint32_t u = (uint32_t)((hi - lo) >> 12) + 1;
+        r->pheat[j] = r->pheat[j] > UINT32_MAX - u ? UINT32_MAX : r->pheat[j] + u;
+    }
+    if (!part_usable(r, sp->offset, size)) { part_host++; return; }
+    if (r->psub != msub) partial_sync(r);
+    if (!part_usable(r, sp->offset, size)) { part_host++; return; }
+    sp->buffer = r->pbuf;
+    part_dev++;
+}
+
+// A GPU write through buf into [off, off + size) of a partially mirrored pool: the regions it touches are not read
+// from the sparse buffer again before their next whole copy.
+static void partial_wrote(PoolRec *r, uint64_t off, uint64_t size) {
+    uint32_t a, b;
+    part_span(off, size, &a, &b);
+    int changed = 0;
+    for (uint32_t j = a; j <= b && j < r->pn; j++) {
+        if (r->preg[j] && !r->pstale[j]) changed = 1, part_stale++;
+        r->pstale[j] = msub;
+    }
+    if (changed) __atomic_add_fetch(&mirror_gen, 1, __ATOMIC_RELEASE);   // cached bindings resolve again
+}
+
+static void partial_log(uint64_t frame) {
+    if (part_mode != 1) return;
+    plat_mutex_lock_shared(&pool_lock);
+    int n = npl;
+    uint64_t total = 0;
+    for (int i = 0; i < npl; i++) total += plist[i]->import_hi - plist[i]->import_lo;
+    plat_mutex_unlock_shared(&pool_lock);
+    if (!n && !part_res_bytes) return;
+    rt_log("mem: partial mirror frame %llu: pools %d, %.0f of %.0f MiB in VRAM; since the last line: regions moved %llu, "
+           "reads bound from VRAM %llu, from host memory %llu, regions marked written by the GPU %llu%s",
+           (unsigned long long)frame, n, part_res_bytes / 1048576.0, total / 1048576.0, (unsigned long long)part_promoted,
+           (unsigned long long)part_dev, (unsigned long long)part_host, (unsigned long long)part_stale,
+           part_broken ? "; stopped after a bind failure" : "");
+    part_promoted = part_dev = part_host = part_stale = 0;
+}
+
 void vk_mem_use(VkMemSpan *sp) {
     PoolRec *r = sp->pool;
     if (r->mstate == MS_NONE) mirror_create(r);
@@ -1650,6 +2010,11 @@ static void mirror_write_diag(const PoolRec *r, const VkMemSpan *sp, uint64_t si
 void vk_mem_gpu_wrote(const VkMemSpan *sp, uint64_t size) {
     if (size) vk_vertex_cache_buffer_written(sp, size);
     PoolRec *r = sp->pool;
+    if (r && r->pbuf && size) {
+        if (sp->buffer == r->pbuf) rt_fatal("vk: a GPU write was recorded into a partial VRAM mirror");
+        partial_wrote(r, sp->offset, size);
+        return;
+    }
     if (!r || r->mstate != MS_ON || sp->buffer != r->mbuf || !size) return;
     mirror_write_diag(r, sp, size, (uintptr_t)__builtin_return_address(0));
     range_add(&wbl, &nwbl, &cwbl, r, sp->offset, size);
@@ -1664,7 +2029,7 @@ void nvn_pool_flushed(const pool_t *p, uint64_t off, uint64_t size) {
     plat_mutex_lock_shared(&pool_lock);
     const pidx_ent *e = pidx_find(&pool_index, (uintptr_t)p->mem, 0);
     PoolRec *r = e && e->key == p ? e->buf : NULL;
-    if (r && r->mstate == MS_ON) {
+    if (r && (r->mstate == MS_ON || r->pbuf)) {
         uint64_t a = (uintptr_t)p->mem + off, b = a + size;
         plat_mutex_lock(&flush_lock);
         mirror_flush_add(r, a, b);
@@ -1724,6 +2089,7 @@ void vk_mem_mirror_begin(void) {
     mrep.subs++;
     mrep.presnap_queries += q;
     mrep.presnap_t += qpc() - t0;
+    partial_promote();
 }
 
 int vk_mem_mirror_pending(void) { return npend; }
@@ -1899,6 +2265,7 @@ static void mirror_log(uint64_t frame) {
            a.first_n / f, a.first_bytes / f / M, a.wb_bytes / f / M, a.wb_copies / f, fc / f, fb / f / M,
            a.presnap_queries / f, a.presnap_bytes / f / M, a.sync_queries / f, a.prologues / f, qpc_ms(a.presnap_t + a.sync_t) / f,
            qpc_ms(a.presnap_t) / f, qpc_ms(a.sync_t) / f, ver);
+    partial_log(frame);
 }
 
 // With TOTK_TRACE=perf every 600 frames: what holds device-local memory, to see what grows over a long session.
@@ -2345,7 +2712,9 @@ void vk_mem_shutdown(void) {
     plat_mutex_lock(&pool_lock);
     for (int i = 0; i < pool_index.n; i++) destroy_rec(c, pool_index.e[i].buf);
     pool_index.n = 0;
-    nm = npend = nwbl = 0;   // mirrors went with their pools
+    nm = npend = nwbl = npl = 0;   // mirrors went with their pools
+    if (part_sem) vkDestroySemaphore(c->device, part_sem, NULL), part_sem = VK_NULL_HANDLE;   // the device is idle
+    part_mode = -1, part_broken = 0, part_sem_pending = 0;
     plat_mutex_lock(&shadow_lock);
     nstouch = nspend = 0;   // shadows too
     s_live_n = s_live_bytes = 0;

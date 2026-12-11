@@ -234,6 +234,14 @@ void vk_mem_use(VkMemSpan *sp);
 void vk_mem_pick(VkMemSpan *sp);
 #define VK_MEM_USE(sp) do { if (vk_mirror_on && (sp).pool) vk_mem_use(&(sp)); } while (0)
 #define VK_MEM_PICK(sp) do { if (vk_mirror_on && (sp).pool) vk_mem_pick(&(sp)); } while (0)
+// VK_MEM_USE_N: as VK_MEM_USE for a binding of [sp.offset, sp.offset + size) that the GPU only reads when !written.
+// A pool left imported for the VRAM budget may then bind its partial VRAM mirror (vk_memory.c): only when every 2 MiB
+// region of the range is resident there. Use it where the size is known; VK_MEM_USE keeps guest memory for such pools.
+void vk_mem_use_n(VkMemSpan *sp, uint64_t size, int written);
+#define VK_MEM_USE_N(sp, size, written) do { if (vk_mirror_on && (sp).pool) vk_mem_use_n(&(sp), (size), (written)); } while (0)
+// vk_sync.c, right before each replay vkQueueSubmit2: 1 and *out filled when a partial mirror bound memory since the
+// previous one (the submission must wait for that semaphore: its prologue copies into the new regions).
+int vk_mem_bind_wait(VkSemaphoreSubmitInfo *out);
 void vk_mem_gpu_wrote(const VkMemSpan *sp, uint64_t size);
 uint64_t vk_mem_mirror_budget_refused(void);   // bytes of buffer-bound pools left imported for the VRAM budget
 void vk_vertex_cache_written(void);       // potential GPU buffer writes invalidate read-only vertex snapshots

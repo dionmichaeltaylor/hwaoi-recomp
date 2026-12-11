@@ -451,6 +451,8 @@ static VkCommandBuffer split_impl(int wait) {
                                         {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cb}};
     VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = pro ? 2 : 1,
                         .pCommandBufferInfos = pro ? cbi : cbi + 1};
+    VkSemaphoreSubmitInfo bound;   // memory a partial VRAM mirror bound for this part's prologue
+    if (vk_mem_bind_wait(&bound)) si.waitSemaphoreInfoCount = 1, si.pWaitSemaphoreInfos = &bound;
     vk_queue_lock();
     VkResult r = vkQueueSubmit2(c->gfx_queue, 1, &si, prefix);
     vk_queue_unlock();
@@ -535,6 +537,8 @@ uint64_t vk_sync_submit_record(VkSyncRecordFn record, void *context, uint64_t su
                         .commandBufferInfoCount = (pro ? 1u : 0u) + (recorded ? 1u : 0u),
                         .pCommandBufferInfos = pro ? cbi : cbi + 1, .signalSemaphoreInfoCount = 1,
                         .pSignalSemaphoreInfos = &sig};
+    VkSemaphoreSubmitInfo bound;   // memory a partial VRAM mirror bound for this submission's prologue
+    if (vk_mem_bind_wait(&bound)) si.waitSemaphoreInfoCount = 1, si.pWaitSemaphoreInfos = &bound;
     vk_queue_lock();
     VkResult r = vkQueueSubmit2(c->gfx_queue, 1, &si, VK_NULL_HANDLE);
     vk_queue_unlock();
