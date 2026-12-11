@@ -1,5 +1,20 @@
 # Live bring-up ledger — 2026-11-06
 
+## December 11: first in-game run of the December 10 changes (GTX 1660 Ti, TOTK_TRACE=perf)
+
+A 5,460-frame run (about 2.5 minutes, ending in a fight) logged every new marker, so the changes were live.
+
+- Vertex cache `auto` made fights slower. Between frames 1,800 and 2,400 the cache filled and then sat at its 512 MiB budget with evictions about
+  equal to copies (no_room skips 57,000-157,000 per 600 frames), copying about 250 MiB of vertex ranges a frame. Fight
+  GPU time was 35-44 ms a frame (fights ran at 25-26 FPS), against 20-31 ms in the December 10 run with the same
+  streams read over PCIe in place. The default is back to off; `TOTK_VERTEX_CACHE=auto` still selects auto.
+- Partial texture uploads worked: the texture re-uploaded every frame now moves 31-46 MiB per 60 frames on the
+  written-rows path, against 375 MiB per 60 frames before.
+- Translator prestart: 3 children started in 409 ms at boot; no one-shot shader wait was logged.
+- RomFS: no first-open verification froze a frame; the largest RomFS read time on a slow-frame line was 124 thread-ms.
+- Still unexplained: a run of 300-640 ms frames at 2,003-2,013 (one with 113 ms of texture blocking), and a 714 ms
+  frame at 1,195 with no blocked time recorded.
+
 ## December 10: performance fixes from a 10.7-minute GTX 1660 Ti run (TOTK_TRACE=perf)
 
 The run averaged 45 FPS (25 of 220 windows under 30). These changes target what its log attributes the losses to.

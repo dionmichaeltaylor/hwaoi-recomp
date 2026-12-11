@@ -1,4 +1,4 @@
-"""Vertex cache auto mode: on only once the VRAM mirror left a pool in host memory for the budget."""
+"""Vertex cache: off unless set; auto is on only once the VRAM mirror left a pool in host memory for the budget."""
 import os
 from pathlib import Path
 import shutil
@@ -36,7 +36,7 @@ static uint64_t refused;
 static const char *setting;
 static const char *cfg_get(const char *k) { assert(!strcmp(k, "TOTK_VERTEX_CACHE")); return setting; }
 static int rt_knob(const char *n, const char *d) { assert(!strcmp(n, "VERTEX_CACHE") && !strcmp(d, "0"));
-    return !strcmp(setting, "ab") ? 2 : strcmp(setting, "0") != 0; }
+    return !setting ? 0 : !strcmp(setting, "ab") ? 2 : strcmp(setting, "0") != 0; }
 static int rt_ab(void) { return ab_phase; }
 static uint64_t vk_mem_mirror_budget_refused(void) { return refused; }
 static void rt_log(const char *f, ...) { (void)f; logs++; }
@@ -45,7 +45,7 @@ enum { CACHE_AUTO = 3 };
         active = active.replace("enum { CACHE_AUTO = 3 };", "")
         main = r'''
 int main(int argc, char **argv) {
-    setting = argc > 1 ? argv[1] : "";   // "" is an unset key
+    setting = argc > 1 && strcmp(argv[1], "unset") ? argv[1] : NULL;
     // Before any refusal, after one, and again (announced once).
     int a = vk_vertex_cache_active(); refused = 4655ull << 20; int b = vk_vertex_cache_active(); int c = vk_vertex_cache_active();
     ab_phase = 1; int d = vk_vertex_cache_active();
@@ -64,8 +64,8 @@ int main(int argc, char **argv) {
             self.assertEqual(ran.returncode, 0, ran.stderr)
             self.assertEqual(ran.stdout.strip(), expect)
 
-    def test_default_and_auto_follow_the_mirror_refusal(self):
-        self.run_case("", "0111 logs=1")   # unset: auto
+    def test_default_is_off_and_auto_follows_the_mirror_refusal(self):
+        self.run_case("unset", "0000 logs=0")
         self.run_case("auto", "0111 logs=1")
 
     def test_explicit_settings_ignore_the_refusal(self):

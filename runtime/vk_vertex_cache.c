@@ -27,15 +27,15 @@ static int cache_mode=-1;
 static VmaPool pool;
 static int pool_tried;
 static uint64_t last_log;
-// TOTK_VERTEX_CACHE: 0 off, 1 on, ab alternates (TOTK_AB), auto (default) on once the VRAM mirror left a pool in host
-// memory for the budget (vk_mem_mirror_budget_refused). There the GPU read every vertex stream of the pool over PCIe:
-// a 4655 MiB pool on a 6 GiB GTX 1660 Ti bound 1.6-6 GiB of vertex ranges a frame from host memory in fights, and the
-// GPU took 20-31 ms a frame against about 1 ms in menus. Uniform blocks already come from vk_usnap.c's copies.
+// TOTK_VERTEX_CACHE: 0 (default) off, 1 on, ab alternates (TOTK_AB), auto on once the VRAM mirror left a pool in host
+// memory for the budget (vk_mem_mirror_budget_refused). Opt-in: in a GTX 1660 Ti fight (4655 MiB pool left imported)
+// auto copied about 250 MiB of vertex ranges a frame through a cache thrashing at its 512 MiB budget (evictions about
+// equal to copies), and GPU time rose to 35-44 ms a frame from 20-31 ms with the streams read over PCIe in place.
 enum { CACHE_AUTO = 3 };
 int vk_vertex_cache_active(void) {
     if(cache_mode<0){
         const char *e=cfg_get("TOTK_VERTEX_CACHE");
-        cache_mode=!e || !*e || !strcmp(e,"auto") ? CACHE_AUTO : rt_knob("VERTEX_CACHE","0");
+        cache_mode=e && !strcmp(e,"auto") ? CACHE_AUTO : rt_knob("VERTEX_CACHE","0");
     }
     if(cache_mode!=CACHE_AUTO)return RT_KNOB_ON(cache_mode);
     static int announced;
@@ -43,7 +43,7 @@ int vk_vertex_cache_active(void) {
     if(refused && !announced){
         announced=1;
         rt_log("vertex-cache: on (auto): %.1f MiB of buffer-bound pools stay in host memory for the VRAM budget; "
-               "vertex streams of up to %llu MiB are snapshotted into VRAM (TOTK_VERTEX_CACHE=0 turns it off)",
+               "vertex streams of up to %llu MiB are snapshotted into VRAM",
                refused/1048576.0,(unsigned long long)(VERTEX_MAX_RANGE>>20));
     }
     return refused!=0;
